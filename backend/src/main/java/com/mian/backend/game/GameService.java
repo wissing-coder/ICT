@@ -17,6 +17,7 @@ import java.util.*;
 @Service
 public class GameService {
     static final String VERSION="tingyuxuan-2.0";
+    static final String CURRENT_VERSION="tingyuxuan-2.1";
     static final List<String> ROLES=List.of("xuan","yu","lin");
     static final int[] MINUTES={0,2,3,7,4,0};
     static final int[] EARLY={0,0,1,3,0,0};
@@ -49,6 +50,7 @@ public class GameService {
         public List<Map<String,Object>> messages=new ArrayList<>(),exploration=new ArrayList<>();
         public Map<String,Map<String,Object>> requests=new LinkedHashMap<>();
         public Map<String,Integer> npcAsked=new HashMap<>();
+        public Map<String,Map<String,Integer>> hints=new HashMap<>();
     }
     static class Ticket { String name,role,avatar,token; long since,seen; }
     record Pending(String botId,String questionId,int phase,long deadline,String fallback,String clue,String to){}
@@ -77,6 +79,7 @@ public class GameService {
             @Value("${game.icp}")String icp,@Value("${game.police-number}")String police,@Value("${game.police-url}")String policeUrl) throws Exception {
         this.store=store;this.minute=minute;this.presence=presence;this.icp=icp;this.police=police;this.policeUrl=policeUrl;
         try(var in=new ClassPathResource("cases/tingyuxuan-2.json").getInputStream()) {cases.put(VERSION,json.readValue(in,new TypeReference<>(){}));}
+        try(var in=new ClassPathResource("cases/tingyuxuan-21.json").getInputStream()) {cases.put(CURRENT_VERSION,json.readValue(in,new TypeReference<>(){}));}
         for(String state:store.loadAll()) {
             Room r=json.readValue(state,Room.class);rooms.put(r.code,r);
         }
@@ -105,7 +108,17 @@ public class GameService {
         return m("npcName",answer.get("by"),"answer",answer.get("text"),"newClue",null,"remainQuota",15-r.npcAsked.getOrDefault(npc,0),"latencyMs",now()-start);
     }
     Player newPlayer(Room r,String name,String token){Player p=new Player();p.id=uid();p.name=name;p.digest=hash(token);p.seen=now();r.players.add(p);return p;}
-    Room create(String mode){need(rooms.size()<500,"当前试玩房间已满。");Room r=new Room();do{r.code=UUID.randomUUID().toString().substring(0,8).toUpperCase();}while(rooms.containsKey(r.code));r.mode=mode;rooms.put(r.code,r);return r;}
+    Room create(String mode){need(rooms.size()<500,"当前试玩房间已满。");Room r=new Room();do{r.code=UUID.randomUUID().toString().substring(0,8).toUpperCase();}while(rooms.containsKey(r.code));r.mode=mode;r.caseVersion=CURRENT_VERSION;rooms.put(r.code,r);return r;}
+    boolean sceneFirst(Room r){return CURRENT_VERSION.equals(r.caseVersion);}
+    int phaseMinutes(Room r){return sceneFirst(r)&&r.phase==3?9:MINUTES[r.phase];}
+    @SuppressWarnings("unchecked") List<Map<String,Object>> scenes(Room r){
+        var entries=(List<Map<String,Object>>)object(r,"exploration").get("scenes");
+        if(!sceneFirst(r))return entries;
+        return entries.stream().map(s->m("id",s.get("id"),"title",s.get("title"),"image",s.get("image"),
+            "hotspots",((List<Map<String,Object>>)s.get("hotspots")).stream()
+                .filter(h->((Number)h.get("phase")).intValue()<=r.phase).toList()))
+            .filter(s->!((List<?>)s.get("hotspots")).isEmpty()).toList();
+    }
     String avatar(String role,String value){need(ROLES.contains(role),"请选择有效角色。");if(value.isBlank())return role+"-1";need(value.equals(role+"-1")||value.equals(role+"-2"),"外观与角色不符。");return value;}
     String avatar(Player p){return p.avatarId!=null?p.avatarId:p.role==null?null:p.role+"-1";}
     void seat(Room r,Player p,String role,String appearance){need(r.phase==0,"开场后角色和外观已固定。");String a=avatar(role,appearance);need(r.players.stream().noneMatch(x->x!=p&&role.equals(x.role)),"角色已被选择。");if(!role.equals(p.role))p.ready=false;p.role=role;p.avatarId=a;r.recruiting=0;}
@@ -113,7 +126,7 @@ public class GameService {
     List<String> vacancies(Room r){return ROLES.stream().filter(role->r.players.stream().noneMatch(p->role.equals(p.role))).toList();}
     boolean botEligible(Room r){return r.phase==0&&!r.mode.equals("quick")&&r.players.size()>=1&&r.players.size()<3&&r.players.stream().allMatch(p->!p.bot&&p.role!=null&&p.ready&&now()-p.seen<presence);}
     void bots(Room r){for(String role:vacancies(r)){Player p=new Player();p.id=uid();p.name=NAMES.get(role);p.role=role;p.avatarId=role+"-1";p.bot=true;p.ready=true;r.players.add(p);}}
-    public synchronized Map<String,Object> bootstrap(){return m("roles",cases.get(VERSION).get("roles"),"version",VERSION,"avatars",ROLES.stream().flatMap(r->List.of(r+"-1",r+"-2").stream()).map(id->m("id",id,"role",id.split("-")[0],"portrait","/assets/portraits/"+id+".webp","thumbnail","/assets/portraits/"+id+"-thumb.webp")).toList(),"icp",icp,"police",police,"policeUrl",policeUrl);}
+    public synchronized Map<String,Object> bootstrap(){return m("roles",cases.get(CURRENT_VERSION).get("roles"),"version",CURRENT_VERSION,"avatars",ROLES.stream().flatMap(r->List.of(r+"-1",r+"-2").stream()).map(id->m("id",id,"role",id.split("-")[0],"portrait","/assets/portraits/"+id+".webp","thumbnail","/assets/portraits/"+id+"-thumb.webp")).toList(),"icp",icp,"police",police,"policeUrl",policeUrl);}
     public synchronized Object entry(String action,Map<String,Object>b,String auth,String ip){
         need(List.of("create","join","solo","match").contains(action),"未知入口。");limit("entry:"+ip,20);
         String name=clean(b.get("name"),20);
@@ -156,9 +169,10 @@ public class GameService {
         r.phase++;r.since=now();r.phaseReady.clear();r.releasedAt=0;r.recruiting=0;
     }
     String block(Room r){
-        if(now()-r.since<EARLY[r.phase]*minute)return "仍在最短调查时间内";
+        if(now()-r.since<(sceneFirst(r)&&r.phase==3?5:EARLY[r.phase])*minute)return "仍在最短调查时间内";
         if(r.phase==2&&r.clues.isEmpty())return "先调查至少一件现场证物";
         if(r.phase==3&&r.clues.size()<12)return "等待证物齐全";
+        if(sceneFirst(r)&&r.phase==3&&r.clues.values().stream().noneMatch("真人发现"::equals)&&r.releasedAt==0)return "仍可在场景调查";
         if(r.phase==3&&r.releasedAt>0&&now()-r.releasedAt<minute/2)return "请先阅读补发证物";
         return "";
     }
@@ -197,16 +211,18 @@ public class GameService {
     void tick(Room r){
         if(r.phase<1||r.phase>4)return;boolean changed=false;long elapsed=now()-r.since;
         for(Player p:r.players)if(p.bot){String key=r.phase+":"+p.id;
-            if((r.phase==2||r.phase==3)&&elapsed>=1000+(r.players.indexOf(p)%2)*700&&!r.botActions.contains(key)){
-                var clue=clues(r).stream().filter(c->((Number)c.get("phase")).intValue()==r.phase&&!r.clues.containsKey(c.get("id"))).findFirst().orElse(null);
+            long botDelay=sceneFirst(r)?minute/2:1000;
+            if((r.phase==2||r.phase==3)&&elapsed>=botDelay+(r.players.indexOf(p)%2)*700&&!r.botActions.contains(key)){
+                var clue=clues(r).stream().filter(c->((Number)c.get("phase")).intValue()==r.phase&&!r.clues.containsKey(c.get("id")))
+                    .filter(c->!sceneFirst(r)||!List.of("C06","C09","C10","C11").contains(c.get("id"))).findFirst().orElse(null);
                 String id=clue==null?null:(String)clue.get("id");if(id!=null)publish(r,id,"AI发现");
                 message(r,p.id,p.name,localReply(r,p,"",id),id,null,null);r.botActions.add(key);changed=true;
             }
             if(r.phase==4&&elapsed>=1000&&!r.votes.containsKey(p.id)){botVote(r,p);changed=true;}
         }
-        if(r.phase==3&&elapsed>=5*minute&&r.clues.size()<12){for(var c:clues(r))publish(r,(String)c.get("id"),"系统补发");r.releasedAt=now();changed=true;}
+        if(r.phase==3&&elapsed>=(sceneFirst(r)?7:5)*minute&&r.clues.size()<12){for(var c:clues(r))publish(r,(String)c.get("id"),"系统补发");r.releasedAt=now();changed=true;}
         boolean humansDone=r.players.stream().allMatch(p->p.bot||r.phaseReady.contains(p.id));
-        if(r.phase<=3&&((elapsed>=MINUTES[r.phase]*minute&&(r.releasedAt==0||now()-r.releasedAt>=minute/2))||(humansDone&&block(r).isEmpty()))){move(r);changed=true;}
+        if(r.phase<=3&&((elapsed>=phaseMinutes(r)*minute&&(r.releasedAt==0||now()-r.releasedAt>=minute/2))||(humansDone&&block(r).isEmpty()))){move(r);changed=true;}
         else if(r.phase==4&&(r.votes.size()==3||elapsed>=4*minute)){move(r);changed=true;}
         if(changed)save(r);
     }
@@ -230,14 +246,29 @@ public class GameService {
             case "recruit" -> {host(r,p);need(botEligible(r)&&r.players.size()==2,"需要两位真人准备完成。");if(r.recruiting==0)r.recruiting=now();}
             case "cancel-recruit" -> {host(r,p);r.recruiting=0;}
             case "phase-ready" -> {currentPhase(r,b);need(r.phase>=1&&r.phase<=3,"当前不能确认阶段。");r.phaseReady.add(p.id);tick(r);}
-            case "clue" -> {currentPhase(r,b);String id=string(b,"clueId");need((r.phase==2||r.phase==3)&&clues(r).stream().anyMatch(c->c.get("id").equals(id)&&((Number)c.get("phase")).intValue()<=r.phase),"当前不能调查此证物。");publish(r,id,"真人发现");}
+            case "hint" -> {
+                currentPhase(r,b);
+                String id=string(b,"clueId");
+                need(sceneFirst(r)&&(r.phase==2||r.phase==3)&&!r.clues.containsKey(id)
+                    &&scenes(r).stream().anyMatch(s->((List<?>)s.get("hotspots")).stream().anyMatch(h->id.equals(((Map<?,?>)h).get("clueId")))),"当前没有这条提示。");
+                r.hints.computeIfAbsent(p.id,k->new HashMap<>()).merge(id,1,(a,n)->Math.min(2,a+n));
+            }
+            case "clue" -> {currentPhase(r,b);need(!sceneFirst(r),"请到对应场景调查。");String id=string(b,"clueId");need((r.phase==2||r.phase==3)&&clues(r).stream().anyMatch(c->c.get("id").equals(id)&&((Number)c.get("phase")).intValue()<=r.phase),"当前不能调查此证物。");publish(r,id,"真人发现");}
             case "message" -> {
                 currentPhase(r,b);need(r.phase==2||r.phase==3,"讨论仅在调查阶段开放。");need(r.messages.size()<400,"本局讨论数量已达上限。");
                 String clue=nullable(string(b,"clueId")),reply=nullable(string(b,"replyTo")),to=nullable(string(b,"to"));if(clue!=null)citation(r,clue);
+                String kind=string(b,"kind");
+                need(List.of("","challenge","response","defer").contains(kind),"发言类型无效。");
+                if(kind.equals("challenge"))need(clue!=null&&to!=null,"请选一件公开证物与一位角色。");
+                if(kind.equals("response")||kind.equals("defer")) {
+                    need(r.messages.stream().anyMatch(msg->Objects.equals(reply,msg.get("id"))&&"challenge".equals(msg.get("kind"))
+                        &&p.id.equals(msg.get("to"))&&Objects.equals(to,msg.get("speakerId"))&&Objects.equals(clue,msg.get("clueId"))),"只能回应点名给你的质疑。");
+                }
                 if(reply!=null)need(r.messages.stream().anyMatch(x->reply.equals(x.get("id"))),"回复不属于当前房间。");
                 Player recipient=to==null?null:r.players.stream().filter(x->x.id.equals(to)&&x!=p).findFirst().orElseThrow(()->new Failure(400,"请选择其他队友。"));
                 if(recipient!=null&&recipient.bot){need(r.asked<60,"本局 AI 追问次数已用完。");need(!pending.containsKey(r.code+":"+recipient.id),"这位队友正在回应上一条提问。");}
                 String question=clean(b.get("text"),300);message(r,p.id,p.name,question,clue,reply,to);
+                if(!kind.isEmpty())r.messages.getLast().put("kind",kind);
                 if(recipient!=null&&recipient.bot){String qid=(String)r.messages.getLast().get("id");r.asked++;reply(r,recipient,question,clue,qid,p.id);}
             }
             case "ask" -> {currentPhase(r,b);need(r.phase==2||r.phase==3,"调查阶段才能查阅。");limit("npc:"+p.id,12);String clue=nullable(string(b,"clueId"));if(clue!=null)citation(r,clue);String question=clean(b.get("text"),300);
@@ -246,7 +277,7 @@ public class GameService {
                 String text=npc.equals("diary")?clues(r).stream().filter(c->c.get("id").equals(id)).findFirst().orElseThrow().get("body")+"\n\n读法边界："+node.get("boundary"):(String)node.get(r.clues.containsKey("C09")?"withRegister":"default");
                 int count=r.npcAsked.getOrDefault(npc,0);need(count<15,"本局该人物的盘问次数已用完。");r.npcAsked.put(npc,count+1);
                 message(r,p.id,p.name,question,clue,null,(String)node.get("id"));String qid=(String)r.messages.getLast().get("id");message(r,(String)node.get("id"),(String)node.get("name"),text,id,qid,p.id);}
-            case "inspect","present","compare" -> {currentPhase(r,b);need(r.phase==3,"请在搜证对质阶段探索账房。");outcome=explore(r,p,action,string(b,"target"),string(b,"itemId"));}
+            case "inspect","present","compare" -> {currentPhase(r,b);need(r.phase==3||(sceneFirst(r)&&r.phase==2&&action.equals("inspect")),"当前阶段不能调查这里。");outcome=explore(r,p,action,string(b,"target"),string(b,"itemId"));}
             case "vote" -> {
                 currentPhase(r,b);need(r.phase==4&&!r.votes.containsKey(p.id),"当前不能重复指认。");String to=string(b,"target");
                 need(to.isEmpty()||r.players.stream().anyMatch(q->q!=p&&q.id.equals(to)),"只能指认另一名角色或弃票。");
@@ -261,13 +292,14 @@ public class GameService {
     @SuppressWarnings("unchecked") Map<String,Object> explore(Room r,Player p,String action,String target,String item){
         var actions=(List<Map<String,Object>>)object(r,"exploration").get("actions");
         var rule=actions.stream().filter(a->action.equals(a.get("action"))&&target.equals(a.get("target"))).findFirst().orElseThrow(()->new Failure(400,"这个位置没有对应操作。"));
+        if(sceneFirst(r)&&action.equals("inspect"))need(((Number)rule.get("phase")).intValue()<=r.phase,"这个物件稍后开放。");
         var requires=(List<String>)rule.getOrDefault("requires",List.of());
         need(r.inventory.containsAll(requires)&&(!rule.containsKey("itemId")||rule.get("itemId").equals(item)),(String)rule.getOrDefault("blocked","尚未满足调查条件。"));
         String text=(String)rule.get("text"),event=(String)rule.get("event"),reward=(String)rule.get("reward");
         boolean first=event!=null&&r.events.add(event);
         if(event==null||first){r.inventory.addAll((List<String>)rule.get("items"));for(String id:(List<String>)rule.get("clues"))publish(r,id,"真人发现");}
         if(first)r.exploration.add(m("event",event,"by",p.id,"at",now(),"text",text,"reward",reward));
-        return m("text",text,"firstTrigger",first,"reward",reward);
+        return m("text",text,"firstTrigger",first,"reward",reward,"clueId",((List<?>)rule.get("clues")).stream().findFirst().orElse(null));
     }
 
     @SuppressWarnings("unchecked") Map<String,Object> view(Room r,Player me){
@@ -276,10 +308,16 @@ public class GameService {
         int i=0;for(var clue:clues(r)){String id=(String)clue.get("id");boolean open=r.clues.containsKey(id);if(((Number)clue.get("phase")).intValue()<=r.phase)publicClues.add(m("id",id,"title",clue.get("title"),"kind",clue.get("kind"),"body",open?clue.get("body"):null,"via",r.clues.get(id),"question",open?questions.get(i):null,"meaning",r.phase==5?clue.get("meaning"):null,"related",r.phase==5?related.get(i):null));i++;}
         Map<String,Object> result=m("code",r.code,"caseVersion",r.caseVersion,"phase",r.phase,"since",r.since,"serverTime",now(),"phaseDeadline",r.since+MINUTES[r.phase]*minute,"phaseReady",r.phaseReady,"phaseBlock",r.phase>=1&&r.phase<=3?block(r):"","mode",r.mode,"host",!r.mode.equals("quick")&&r.players.getFirst()==me,"me",me.id,"recruiting",r.recruiting>0,"canAddBots",botEligible(r),"roles",c.get("roles"),"opening",c.get("opening"),"players",r.players.stream().map(p->m("id",p.id,"name",p.name,"role",p.role,"avatarId",avatar(p),"isReady",p.ready,"isAI",p.bot,"online",p.bot||now()-p.seen<presence)).toList(),"card",r.phase>0?object(r,"cards").get(me.role):null,"brief",r.phase>0?object(r,"briefs").get(me.role):null,"clues",publicClues,"messages",r.messages,"voted",r.votes.containsKey(me.id),"votedCount",r.votes.size(),"inventory",r.phase>=3?r.inventory:List.of(),"events",r.phase>=3?r.events:List.of(),"exploration",r.phase>=3?r.exploration:List.of(),"aiRemaining",60-r.asked,"teammatePending",pending.entrySet().stream().filter(e->e.getKey().startsWith(r.code+":" )).map(e->m("botId",e.getValue().botId,"questionId",e.getValue().questionId)).toList());
         if(r.phase==5){Player winner=r.players.stream().filter(p->r.votes.values().stream().filter(p.id::equals).count()>=2).findFirst().orElse(null);String choice=r.votes.getOrDefault(me.id,"");result.put("result",m("label",object(r,"verdict").get(winner==null?"split":winner.role.equals("xuan")?"solved":"wrong"),"myChoice",r.players.stream().filter(p->p.id.equals(choice)).map(p->p.name).findFirst().orElse("弃票"),"myClueIds",r.voteClues.getOrDefault(me.id,List.of()),"votes",r.players.stream().map(p->m("from",p.id,"target",r.votes.getOrDefault(p.id,""),"clueIds",r.voteClues.getOrDefault(p.id,List.of()))).toList(),"timeline",c.get("timeline"),"secrets",ROLES.stream().map(role->m("name",NAMES.get(role),"secret",((List<?>)object(r,"briefs").get(role)).get(2))).toList()));}
-        long deadline=r.since+MINUTES[r.phase]*minute;
+        long deadline=r.since+phaseMinutes(r)*minute;
         result.put("phaseDeadlineMs",deadline);
         result.put("phaseDeadline",java.time.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(deadline),java.time.ZoneId.of("Asia/Shanghai")).format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")));
         if(r.phase>=3){result.put("scenes",object(r,"exploration").get("scenes"));result.put("items",object(r,"exploration").get("items"));}
+        if(sceneFirst(r)){
+            if(r.phase>=2)result.put("scenes",scenes(r));
+            result.put("hints",r.hints.getOrDefault(me.id,Map.of()));
+            if(r.phase>0)result.put("rolePrompt",object(r,"prompts").get(me.role));
+            if(r.phase==5)result.put("reconstruction",c.get("reconstruction"));
+        }
         // Snapshot must be detached before releasing the monitor: the HTTP serializer runs later.
         return json.convertValue(result,new TypeReference<Map<String,Object>>(){});
     }

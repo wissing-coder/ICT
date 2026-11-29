@@ -228,5 +228,50 @@
     "bytes": 182530,
     "source": "Original fictional game scene generated on 2026-11-26",
     "license": "AI-generated original game artwork; not represented as CC0"
+  },
+  {
+    "id": "mansion-2.1",
+    "path": "/assets/scenes/mansion.webp",
+    "width": 1440,
+    "height": 810,
+    "bytes": 142660,
+    "source": "Original AI-generated artwork commissioned for this project",
+    "license": "Project artwork, not marked CC0"
+  },
+  {
+    "id": "study-2.1",
+    "path": "/assets/scenes/study.webp",
+    "width": 1320,
+    "height": 743,
+    "bytes": 90674,
+    "source": "Original AI-generated artwork commissioned for this project",
+    "license": "Project artwork, not marked CC0"
+  },
+  {
+    "id": "coat-2.1",
+    "path": "/assets/evidence/coat.webp",
+    "width": 720,
+    "height": 480,
+    "bytes": 37140,
+    "source": "Original AI-generated artwork commissioned for this project",
+    "license": "Project artwork, not marked CC0"
+  },
+  {
+    "id": "fabric-2.1",
+    "path": "/assets/evidence/fabric.webp",
+    "width": 600,
+    "height": 400,
+    "bytes": 38946,
+    "source": "Original AI-generated artwork commissioned for this project",
+    "license": "Project artwork, not marked CC0"
+  },
+  {
+    "id": "trailer-2.1",
+    "path": "/assets/trailer.mp4",
+    "width": 960,
+    "height": 540,
+    "bytes": 234261,
+    "source": "Synthetic three-player test-room game capture",
+    "license": "Project footage"
   }
 ]
